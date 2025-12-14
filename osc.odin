@@ -1,206 +1,302 @@
 package Open_Sound_Control
 
-import "core:fmt"
-import "core:mem"
-import "core:strings"
 import "core:encoding/endian"
+import "core:time"
 
-// CONT: https://opensoundcontrol.stanford.edu/spec-1_0.html#OSC_Messages
-// CONT: https://odin-lang.org/docs/overview/
+// OSC 1.0 Spec: https://opensoundcontrol.stanford.edu/spec-1_0.html
+
+// TODO: Assersions should instead return errors
 
 Timetag :: distinct u64be
 Osc_Blob :: distinct []u8
 
+// The union of supported OSC types
 Type :: union {
-    i32be,
-    Timetag,
-    f32be,
-    string,
-    Osc_Blob,
+	i32be,
+	f32be,
+	string,
+	Osc_Blob,
+	Timetag,
 }
 
+// NTP Epoch is Jan 1, 1900. Unix Epoch is Jan 1, 1970.
+// The difference is ~70 years in seconds.
+SECONDS_FROM_1900_TO_1970 :: 2_208_988_800
+
+// Immediate execution tag (special OSC meaning)
+TIMETAG_IMMEDIATE :: Timetag(1)
+
+// Convert Odin core:time to OSC Timetag
+time_to_timetag :: proc(t: time.Time) -> Timetag {
+	// 1. Get Unix seconds and adjust to NTP epoch
+	unix_sec := time.to_unix_seconds(t)
+	ntp_sec := u64(unix_sec + SECONDS_FROM_1900_TO_1970)
+
+	// 2. Calculate fractional part
+	// We need the nanoseconds part of the current second
+	// (nanos * 2^32) / 10^9
+	nanos := u64(time.duration_nanoseconds(time.diff(time.unix(unix_sec, 0), t)))
+	frac := (nanos << 32) / 1_000_000_000
+
+	return Timetag((ntp_sec << 32) | frac)
+}
+
+// Get current system time as OSC Timetag
+now_timetag :: proc() -> Timetag {
+	return time_to_timetag(time.now())
+}
+
+// Helper: Get the OSC Type Tag char from a Type value
 to_type_tag :: proc(t: Type) -> u8 {
-    switch _ in t {
-    case i32be:
-        return 'i'
-    case Timetag:
-        return 't'
-    case f32be:
-        return 'f'
-    case string:
-        return 's'
-    case Osc_Blob:
-        return 'b'
-    }
-    unreachable()
+	switch _ in t {
+	case i32be:    return 'i'
+	case f32be:    return 'f'
+	case string:   return 's'
+	case Osc_Blob: return 'b'
+	case Timetag:  return 't'
+	}
+	return 0
 }
 
-type_tag_to :: proc(tag: u8) -> Type {
-    switch tag {
-    case 'i':
-        return i32be(0)
-    case 't':
-        return Timetag(0)
-    case 'f':
-        return f32be(0)
-    case 's':
-        return ""
-    case 'b':
-        return Osc_Blob{}
-    }
-    unreachable()
+// Helper: Get a default Type value from a tag char
+type_tag_to_value :: proc(tag: u8) -> Type {
+	switch tag {
+	case 'i': return i32be(0)
+	case 'f': return f32be(0)
+	case 's': return ""
+	case 'b': return Osc_Blob{}
+	case 't': return Timetag(0)
+	}
+	return nil
 }
 
-// Slices must be multiple of 32, align with 0-3 additional \0 bytes
-padding :: #force_inline proc "contextless"(len_to_pad: int) -> int {
-    return 4 - len_to_pad % 4
+// Moves cursor to the next 4-byte boundary
+align_cursor :: #force_inline proc(cursor: ^int) {
+	// Formula to round up to next multiple of 4: (x + 3) & ~3
+	// Or simple loop for clarity:
+	for (cursor^ % 4) != 0 {
+		cursor^ += 1
+	}
 }
 
-message_create :: proc(addr: string, buffer: []u8, vars: ..Type) -> []u8 {
-    cursor := 0
-    buffer_builder := buffer[cursor:]
-
-    assert(addr[0] == '/', "Osc Address is not a valid pattern. String should start with '/'")
-    copy(buffer_builder, transmute([]u8)addr)
-    cursor += len(addr) + padding(len(addr))
-
-    buffer[cursor] = ','
-    cursor += size_of(u8)
-    for v in vars {
-        buffer_builder = buffer[cursor:]
-        buffer[cursor] = to_type_tag(v)
-        cursor += size_of(u8)
-    }
-    cursor += padding(cursor)
-
-    for v in vars {
-        buffer_builder = buffer[cursor:]
-		switch vy in v {
-        case i32be:
-            if !endian.put_i32(buffer_builder, .Big, i32(vy)) {
-                fmt.eprintln("Could not put_i32", #location())
-                continue
-            }
-            cursor += size_of(i32be)
-        case Timetag:
-            fmt.eprintln("message_create(): Timetag not supported", #location())
-            continue
-        case f32be:
-            if !endian.put_f32(buffer_builder, .Big, f32(vy)) {
-                fmt.eprintln("Could not put_f32", #location())
-                continue
-            }
-            cursor += size_of(f32be)
-        case string:
-            copy(buffer_builder, transmute([]u8)vy)
-            cursor += len(vy) + padding(len(vy))
-        case Osc_Blob:
-            endian.put_i32(buffer_builder, .Big, i32(len(vy)))
-            copy(buffer_builder, cast([]u8)vy)
-            cursor += len(vy) + padding(len(vy))
-        }
-    }
-    assert(cursor*8 % 32 == 0)
-    return buffer[:cursor]
+// Helper: Calculate padding to reach the next 4-byte boundary
+// OSC strings are null-terminated, then padded. 
+// A string of len 3 becomes 4 bytes (abc\0).
+// A string of len 4 becomes 8 bytes (abcd\0\0\0\0).
+pad_bytes :: proc(curr_len: int) -> int {
+	return (4 - (curr_len % 4)) % 4
 }
 
-message_parse :: proc(osc_buffer: []u8, alloc := context.allocator) -> (string, []Type) {
-    assert(osc_buffer[0] == '/', "Osc Message must begin with /")
+// ----------------------------------------------------------------------------
+// Message Creation
+// ----------------------------------------------------------------------------
 
-    osc_address_builder, err := strings.builder_make(0, len(osc_buffer), alloc)
-    if err != nil {
-        fmt.eprintln("Unable to create builder")
-        return "", []Type{}
-    }
+message_create :: proc(addr: string, buffer: []u8, vars: ..Type) -> ([]u8, int) {
+	cursor := 0
 
-    cursor := 0
-    for osc_buffer[cursor] != 0 {
-        strings.write_byte(&osc_address_builder, osc_buffer[cursor])
-        cursor += 1
-    }
+	// 1. Write Address Pattern
+	assert(len(addr) > 0 && addr[0] == '/', "OSC Address must start with '/'")
+	copy(buffer[cursor:], addr)
+	cursor += len(addr)
+	
+	// Add required null terminator
+	buffer[cursor] = 0
+	cursor += 1
+	
+	// Pad to 4 bytes
+	padding := pad_bytes(cursor)
+	for i in 0..<padding {
+		buffer[cursor] = 0
+		cursor += 1
+	}
 
-    for osc_buffer[cursor] == 0 {
-        cursor += 1
-    }
+	// 2. Write Type Tag String
+	buffer[cursor] = ','
+	cursor += 1
+	
+	for v in vars {
+		buffer[cursor] = to_type_tag(v)
+		cursor += 1
+	}
+	
+	// Terminate Type Tag String
+	buffer[cursor] = 0
+	cursor += 1
+	
+	// Pad Type Tag String
+	padding = pad_bytes(cursor)
+	for i in 0..<padding {
+		buffer[cursor] = 0
+		cursor += 1
+	}
 
-    out: []Type
-    number_of_values := 0
-    if osc_buffer[cursor] == ',' {
-        cursor += 1
-        cursor_state := cursor
-        for osc_buffer[cursor] != 0 {
-            cursor += 1
-            number_of_values += 1
-        }
-        out = make([]Type, number_of_values, alloc)
-        cursor = cursor_state
-        idx := 0
-        for osc_buffer[cursor] != 0 {
-            // FIXME
-            // Panic: Invalid type conversion: '[]u8' to 'Type' for procedure 'osc::type_tag_to'
-            out[idx] = type_tag_to(osc_buffer[cursor])
-            idx += 1
-            cursor += 1
-        }
-        for osc_buffer[cursor] == 0 {
-            cursor += 1
-        }
-    } else {
-        // Parse manually
-        // out = make([]Type, number_of_values, alloc)
-    }
+	// 3. Write Arguments
+	for v in vars {
+		switch val in v {
+		case i32be:
+			endian.put_i32(buffer[cursor:], .Big, i32(val))
+			cursor += size_of(i32)
+			
+		case f32be:
+			endian.put_f32(buffer[cursor:], .Big, f32(val))
+			cursor += size_of(f32)
+			
+		case Timetag:
+			endian.put_u64(buffer[cursor:], .Big, u64(val))
+			cursor += size_of(u64)
 
-    return strings.to_string(osc_address_builder), out
+		case string:
+			// String: Chars + Null + Padding
+			copy(buffer[cursor:], val)
+			cursor += len(val)
+			buffer[cursor] = 0 // Mandatory null
+			cursor += 1
+			
+			padding := pad_bytes(cursor)
+			for i in 0..<padding {
+				buffer[cursor] = 0
+				cursor += 1
+			}
+
+		case Osc_Blob:
+			// Blob: Size (i32) + Data + Padding
+			size := i32(len(val))
+			endian.put_i32(buffer[cursor:], .Big, size)
+			cursor += size_of(i32)
+			
+			copy(buffer[cursor:], string(val))
+			cursor += len(val)
+			
+			padding := pad_bytes(cursor) // Blobs just pad to 4 bytes, no extra null mandatory if aligned
+			for i in 0..<padding {
+				buffer[cursor] = 0
+				cursor += 1
+			}
+		}
+	}
+
+	return buffer[:cursor], len(vars)
 }
 
-////////////////////////////////////////////////////////////////////
+// ----------------------------------------------------------------------------
+// Message Parsing
+// ----------------------------------------------------------------------------
+
+// Returns:
+// - address: A string view into osc_buffer (valid as long as buffer is valid)
+// - args_count: The number of arguments successfully parsed into args_buffer
+message_parse :: proc(osc_buffer: []u8, args_buffer: []Type) -> (address: string, args_count: int) {
+	if len(osc_buffer) == 0 || osc_buffer[0] != '/' { return "", 0 }
+
+	cursor := 0
+
+	// 1. Read Address (Zero-Copy)
+	addr_start := cursor
+	for cursor < len(osc_buffer) && osc_buffer[cursor] != 0 {
+		cursor += 1
+	}
+	// Cast slice to string directly (creates a view, no allocation)
+	address = string(osc_buffer[addr_start:cursor])
+	
+	cursor += 1 // Skip null terminator
+	align_cursor(&cursor)
+
+	// 2. Check for Arguments
+	if cursor >= len(osc_buffer) || osc_buffer[cursor] != ',' {
+		return address, 0
+	}
+	cursor += 1 // Skip ','
+
+	// Scan Type Tags
+	tag_start := cursor
+	for cursor < len(osc_buffer) && osc_buffer[cursor] != 0 {
+		cursor += 1
+	}
+	tags := osc_buffer[tag_start:cursor]
+	
+	cursor += 1 // Skip null terminator
+	align_cursor(&cursor)
+
+	// 3. Parse Arguments
+	for tag, i in tags {
+		if args_count >= len(args_buffer) {
+			break // Output buffer full
+		}
+
+		switch tag {
+		case 'i':
+			val, ok := endian.get_i32(osc_buffer[cursor:], .Big)
+            assert(ok)
+			args_buffer[args_count] = i32be(val)
+			cursor += 4
+			
+		case 'f':
+			val, ok := endian.get_f32(osc_buffer[cursor:], .Big)
+            assert(ok)
+			args_buffer[args_count] = f32be(val)
+			cursor += 4
+			
+		case 't':
+			val, ok := endian.get_u64(osc_buffer[cursor:], .Big)
+            assert(ok)
+			args_buffer[args_count] = Timetag(val)
+			cursor += 8
+			
+		case 's':
+			str_start := cursor
+			for cursor < len(osc_buffer) && osc_buffer[cursor] != 0 {
+				cursor += 1
+			}
+			// Zero-Copy: Return view into buffer
+			args_buffer[args_count] = string(osc_buffer[str_start:cursor])
+			
+			cursor += 1 // Skip null
+			align_cursor(&cursor)
+			
+		case 'b':
+            size_i32, ok := endian.get_i32(osc_buffer[cursor:], .Big)
+            assert(ok)
+			size := int(size_i32)
+			cursor += 4
+			// Zero-Copy: Return slice of buffer
+			blob_view := osc_buffer[cursor : cursor+size]
+			args_buffer[args_count] = Osc_Blob(blob_view)
+			
+			cursor += size
+			align_cursor(&cursor)
+		}
+		args_count += 1
+	}
+
+	return address, args_count
+}
+
+// ----------------------------------------------------------------------------
 // Tests
-////////////////////////////////////////////////////////////////////
+// ----------------------------------------------------------------------------
 
 import "core:testing"
-import "core:log"
 
 @(test)
-main_test :: proc(t: ^testing.T) {
-    defer free_all(context.temp_allocator)
+test_osc_roundtrip :: proc(t: ^testing.T) {
+	buf: [128]u8
+	addr := "/osc/test"
+	i_val := i32be(123)
+	f_val := f32be(456.78)
+	s_val := "hello"
+    my_blob_data := []u8{0xDE, 0xAD, 0xBE, 0xEF}
+    now_ttag := now_timetag()
 
-    testing.expect(t, to_type_tag(i32be(12)) == 'i')
-    testing.expect(t, to_type_tag(11.2) == 'f')
+	msg, input_vars := message_create(addr, buf[:], i_val, f_val, s_val, Osc_Blob(my_blob_data), now_ttag)
 
-    test_buffer := [64]u8{}
-    msg := message_create("/slider", test_buffer[:], Osc_Blob{36, 37, 38}, i32be(12), 6.3, "message string")
-    testing.expect(t, len(msg)*8%32==0)
-    log.infof("OSC msg: %s with LEN %d\n%v", msg, len(msg), msg)
+    args: [32]Type
+	parsed_addr, args_count := message_parse(msg, args[:])
 
-    {
-        defer free_all(context.temp_allocator)
-        addr, vals := message_parse(msg, context.temp_allocator)
-        log.info(addr, vals)
-    }
-}
-
-@(test)
-test_strings :: proc(t: ^testing.T) {
-    // As seen: https://opensoundcontrol.stanford.edu/spec-1_0-examples.html
-    test_addr :: "/some"
-    {
-    test_str :: "OSC"
-    testing.expect(t, to_type_tag(test_str) == 's')
-
-    test_buffer: [32]u8
-    msg := message_create(test_addr, test_buffer[:], test_str)
-    testing.expect(t, len(msg)*8%32==0)
-    testing.expect_value(t, len(msg), 16)
-    testing.expect_value(t, string(msg[12:12+len(test_str)]), test_str)
-    }
-    {
-    test_str :: "data"
-    testing.expect(t, to_type_tag(test_str) == 's')
-
-    test_buffer: [32]u8
-    msg := message_create(test_addr, test_buffer[:], test_str)
-    testing.expect(t, len(msg)*8%32==0)
-    testing.expect_value(t, len(msg), 20)
-    testing.expect_value(t, string(msg[12:12+len(test_str)]), test_str)
-    }
+	testing.expect_value(t, parsed_addr, addr)
+    testing.expect_value(t, args_count, input_vars)
+	testing.expect_value(t, args[0].(i32be), i_val)
+	testing.expect_value(t, args[1].(f32be), f_val)
+	testing.expect_value(t, args[2].(string), s_val)
+	testing.expect_value(t, string(args[3].(Osc_Blob)), string(my_blob_data))
+	testing.expect_value(t, args[4].(Timetag), now_ttag)
 }
